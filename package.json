@@ -1,7 +1,7 @@
 {
   "name": "x402-subgraph",
-  "version": "0.1.0",
-  "description": "Standardized subgraph for the x402 payment protocol — multi-chain",
+  "version": "0.2.0",
+  "description": "Standardized subgraph for the x402 payment protocol — multi-chain. v0.2.0 adds escrow + batch settlement tracking.",
   "license": "MIT",
   "scripts": {
     "prepare:base": "node scripts/prepare.js base",
@@ -29,6 +29,7 @@
     "@graphprotocol/graph-ts": "^0.32.0"
   },
   "devDependencies": {
+    "matchstick-as": "^0.6.0",
     "mustache": "^4.2.0"
   }
 }

@@ -7,9 +7,12 @@ schema:
 indexerHints:
   prune: auto
 
-# graft:
-#   base: QmPreviousDeploymentId
-#   block: 12345678
+# Note: v0.2.0 is deployed as a full resync from genesis (not a graft from
+# v0.1.x). Rationale: the new X402Settlement entity + escrow/batch fields are
+# only meaningful when populated across the entire history; grafting would
+# leave pre-graft data with null escrow flags + missing settlement entities,
+# making queries like "% of historical volume through Coinbase Commerce" wrong.
+# v0.1.x keeps serving until v0.2.0 catches up (Studio handles overlap).
 
 dataSources:
 
@@ -51,6 +54,7 @@ dataSources:
       language: wasm/assemblyscript
       entities:
         - X402Payment
+        - X402Settlement
         - X402AddressSummary
         - X402DailyStats
         - Facilitator

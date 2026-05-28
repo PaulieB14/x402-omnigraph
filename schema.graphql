@@ -31,6 +31,25 @@ type Facilitator @entity(immutable: false) {
   payments: [X402Payment!]! @derivedFrom(field: "facilitator")
 }
 
+# ─── Per-Transaction Settlement ─────────────────────────────────────────────────
+# Groups all AuthorizationUsed events in the same tx so consumers can detect
+# batch settlements (batchTransferWithAuthorization, selector 0xcccbb34c) and
+# escrow flows (Coinbase Commerce's AuthCaptureEscrow). Mutable because authCount
+# grows as additional auths in the same tx are processed.
+
+type X402Settlement @entity(immutable: false) {
+  id: Bytes!                       # transactionHash
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  facilitator: Facilitator!
+  authCount: Int!                  # total AuthorizationUsed events in this tx
+  totalVolume: BigInt!
+  totalVolumeDecimal: BigDecimal!
+  isBatch: Boolean!                # derived: authCount > 1
+  hasEscrowLeg: Boolean!           # any payment in this tx routes to a known escrow recipient
+  payments: [X402Payment!]! @derivedFrom(field: "settlement")
+}
+
 # ─── Individual Payment ──────────────────────────────────────────────────────────
 # Best practice: immutable entity — payments never change after creation
 # Yields ~28% faster indexing and ~48% lower storage
@@ -45,6 +64,7 @@ type X402Payment @entity(immutable: true) {
   from: Bytes!                     # payer wallet
   to: Bytes!                       # resource server (recipient)
   facilitator: Facilitator         # the settling facilitator (nullable for Permit2 path)
+  settlement: X402Settlement       # link to per-tx aggregate (nullable for Permit2 path)
 
   # Payment details
   amount: BigInt!                  # atomic units
@@ -57,6 +77,11 @@ type X402Payment @entity(immutable: true) {
 
   # Transfer method
   transferMethod: TransferMethod!
+
+  # Architecture flags (derived from on-chain context, not from the event itself).
+  # Nullable so the schema remains graft-compatible — payments indexed before v0.2.0
+  # have a null value here; payments from v0.2.0 onward always carry true/false.
+  isEscrowDeposit: Boolean         # recipient is a known escrow contract (e.g. Coinbase Commerce AuthCaptureEscrow)
 
   # Chain context
   chainId: BigInt!
@@ -74,6 +99,12 @@ type X402AddressSummary @entity(immutable: false) {
   totalVolumeDecimal: BigDecimal!
   firstPaymentTimestamp: BigInt!
   lastPaymentTimestamp: BigInt!
+
+  # Architecture flags — nullable for graft compatibility (entities indexed in v0.1.x
+  # may not have these fields; v0.2.0+ initializes them defensively on update).
+  isKnownEscrow: Boolean           # this address is on the curated escrow allowlist
+  escrowDeposits: BigInt           # count of incoming payments where role=RECIPIENT and isKnownEscrow=true
+  escrowVolume: BigInt             # atomic-unit sum of escrow-routed payments
 }
 
 # ─── Daily Rollups ───────────────────────────────────────────────────────────────
@@ -86,6 +117,15 @@ type X402DailyStats @entity(immutable: false) {
   totalVolumeDecimal: BigDecimal!
   eip3009Payments: BigInt!
   permit2Payments: BigInt!
+
+  # Architecture-aware counters (added 2026-05 from amp-derived findings).
+  # Nullable so daily-stats rows from v0.1.x can graft cleanly; v0.2.0+ rows
+  # always carry concrete values via defensive initialization in helpers.ts.
+  batchSettlements: BigInt         # txs with authCount > 1
+  batchedPayments: BigInt          # individual auths inside batch settlements
+  escrowDeposits: BigInt           # payments where recipient is a known escrow contract
+  escrowVolume: BigInt
+  escrowVolumeDecimal: BigDecimal
 
   # Raw USDC Transfer-event counts derived from receipt scanning inside
   # handleAuthorizationUsed — matches x402scan's methodology. A single x402

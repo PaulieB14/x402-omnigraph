@@ -7,6 +7,7 @@ import {
   updateFacilitatorAggregates,
   updateAddressSummary,
   updateDailyStats,
+  isKnownEscrow,
   makePaymentId,
   toDecimal
 } from './helpers'
@@ -77,6 +78,9 @@ function handleSettlement(
   payment.assetSymbol = USDC_SYMBOL
   payment.nonce = null
   payment.transferMethod = 'PERMIT2'
+  payment.isEscrowDeposit = isKnownEscrow(transferTo as Bytes)
+  // settlement is intentionally null for Permit2 (only EIP-3009 path participates
+  // in tx-level batch detection, since Permit2 emits no AuthorizationUsed events).
   payment.chainId = CHAIN_ID
   payment.network = NETWORK
   payment.save()
@@ -86,7 +90,7 @@ function handleSettlement(
   }
   updateAddressSummary(transferFrom, 'PAYER', transferValue, blockTimestamp)
   updateAddressSummary(transferTo, 'RECIPIENT', transferValue, blockTimestamp)
-  updateDailyStats(blockTimestamp, transferValue, false)
+  updateDailyStats(blockTimestamp, transferValue, false, transferTo as Bytes)
 }
 
 export function handleSettled(event: Settled): void {

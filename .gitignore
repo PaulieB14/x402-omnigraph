@@ -5,3 +5,5 @@ generated/
 dist/
 cache/
 out/
+tests/.bin/
+tests/.latest.json

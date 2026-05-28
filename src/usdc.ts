@@ -7,6 +7,8 @@ import {
   updateFacilitatorAggregates,
   updateAddressSummary,
   updateDailyStats,
+  upsertSettlement,
+  isKnownEscrow,
   bumpTransferCounters,
   makePaymentId,
   toDecimal
@@ -109,6 +111,16 @@ export function handleAuthorizationUsed(event: AuthorizationUsed): void {
     return
   }
 
+  // ── Upsert per-tx Settlement aggregate (for batch detection) ─────────
+  let settlement = upsertSettlement(
+    event.transaction.hash,
+    event.block.number,
+    event.block.timestamp,
+    facilitatorId,
+    transferValue,
+    transferTo
+  )
+
   // ── Create X402Payment entity ────────────────────────────────────────
   let paymentId = makePaymentId(event.transaction.hash, event.logIndex)
   let payment = new X402Payment(paymentId)
@@ -119,12 +131,14 @@ export function handleAuthorizationUsed(event: AuthorizationUsed): void {
   payment.from = event.params.authorizer
   payment.to = transferTo
   payment.facilitator = facilitatorId
+  payment.settlement = settlement.id
   payment.amount = transferValue
   payment.amountDecimal = toDecimal(transferValue)
   payment.asset = USDC_ADDRESS
   payment.assetSymbol = USDC_SYMBOL
   payment.nonce = event.params.nonce
   payment.transferMethod = 'EIP3009'
+  payment.isEscrowDeposit = isKnownEscrow(transferTo)
   payment.chainId = CHAIN_ID
   payment.network = NETWORK
   payment.save()
@@ -133,7 +147,7 @@ export function handleAuthorizationUsed(event: AuthorizationUsed): void {
   updateFacilitatorAggregates(facilitator as Facilitator, transferValue)
   updateAddressSummary(event.params.authorizer, 'PAYER', transferValue, event.block.timestamp)
   updateAddressSummary(transferTo, 'RECIPIENT', transferValue, event.block.timestamp)
-  updateDailyStats(event.block.timestamp, transferValue, true)
+  updateDailyStats(event.block.timestamp, transferValue, true, transferTo)
 
   // ── Bump x402scan-style transfer counters from receipt scan ─────────
   // (allTransferCount/allTransferVolume = ALL Transfer logs in this tx,

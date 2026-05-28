@@ -2,6 +2,7 @@ import { BigInt, BigDecimal, Bytes, Address } from '@graphprotocol/graph-ts'
 import {
   X402AddressSummary,
   X402DailyStats,
+  X402Settlement,
   Facilitator
 } from '../generated/schema'
 
@@ -16,6 +17,17 @@ export const USDC_DECIMALS = 6
 export const TRANSFER_TOPIC = Bytes.fromHexString(
   '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 )
+
+// ── Known escrow recipients ─────────────────────────────────────────────────
+// Coinbase Commerce's AuthCaptureEscrow on Base — receives EIP-3009 deposits
+// from buyers and later "captures" funds out to per-merchant minimal-proxy
+// settlement clones. Surfaced by cross-validating amp-derived/ in 2026-05.
+// Source: data/amp-derived/architecture_findings.md
+const ESCROW_AUTH_CAPTURE = Address.fromString('0x0e3df9510de65469c4518d7843919c0b8c7a7757')
+
+export function isKnownEscrow(address: Bytes): boolean {
+  return address.equals(ESCROW_AUTH_CAPTURE)
+}
 
 export const ZERO_BI = BigInt.fromI32(0)
 export const ONE_BI = BigInt.fromI32(1)
@@ -58,6 +70,47 @@ export function updateFacilitatorAggregates(
   facilitator.save()
 }
 
+// ── Settlement aggregator (per-tx) ──────────────────────────────────────────
+export function upsertSettlement(
+  txHash: Bytes,
+  blockNumber: BigInt,
+  blockTimestamp: BigInt,
+  facilitatorId: Bytes,
+  amount: BigInt,
+  recipient: Bytes
+): X402Settlement {
+  let settlement = X402Settlement.load(txHash)
+  let wasBatchBefore = false
+  if (settlement == null) {
+    settlement = new X402Settlement(txHash)
+    settlement.blockNumber = blockNumber
+    settlement.blockTimestamp = blockTimestamp
+    settlement.facilitator = facilitatorId
+    settlement.authCount = 0
+    settlement.totalVolume = ZERO_BI
+    settlement.totalVolumeDecimal = ZERO_BD
+    settlement.isBatch = false
+    settlement.hasEscrowLeg = false
+  } else {
+    wasBatchBefore = settlement.isBatch
+  }
+  settlement.authCount = settlement.authCount + 1
+  settlement.totalVolume = settlement.totalVolume.plus(amount)
+  settlement.totalVolumeDecimal = settlement.totalVolumeDecimal.plus(toDecimal(amount))
+  settlement.isBatch = settlement.authCount > 1
+  if (isKnownEscrow(recipient)) {
+    settlement.hasEscrowLeg = true
+  }
+  settlement.save()
+
+  if (!wasBatchBefore && settlement.isBatch) {
+    bumpBatchTxCounter(blockTimestamp)
+  } else if (wasBatchBefore && settlement.isBatch) {
+    bumpBatchedPayments(blockTimestamp, ONE_BI)
+  }
+  return settlement as X402Settlement
+}
+
 // ── Address summary (payer or recipient) ────────────────────────────────────
 export function updateAddressSummary(
   address: Bytes,
@@ -67,6 +120,7 @@ export function updateAddressSummary(
 ): void {
   let id = makeSummaryId(role, address)
   let summary = X402AddressSummary.load(id)
+  let escrow = role == 'RECIPIENT' && isKnownEscrow(address)
   if (summary == null) {
     summary = new X402AddressSummary(id)
     summary.address = address
@@ -76,10 +130,19 @@ export function updateAddressSummary(
     summary.totalVolumeDecimal = ZERO_BD
     summary.firstPaymentTimestamp = timestamp
   }
+  // Defensive init: when grafting from v0.1.x, these fields are null on
+  // pre-existing entities. Set them on first v0.2.0+ touch.
+  if (summary.isKnownEscrow === null) summary.isKnownEscrow = escrow
+  if (summary.escrowDeposits === null) summary.escrowDeposits = ZERO_BI
+  if (summary.escrowVolume === null) summary.escrowVolume = ZERO_BI
   summary.totalPayments = summary.totalPayments.plus(ONE_BI)
   summary.totalVolume = summary.totalVolume.plus(amount)
   summary.totalVolumeDecimal = summary.totalVolumeDecimal.plus(toDecimal(amount))
   summary.lastPaymentTimestamp = timestamp
+  if (escrow) {
+    summary.escrowDeposits = (summary.escrowDeposits as BigInt).plus(ONE_BI)
+    summary.escrowVolume = (summary.escrowVolume as BigInt).plus(amount)
+  }
   summary.save()
 }
 
@@ -87,7 +150,8 @@ export function updateAddressSummary(
 export function updateDailyStats(
   timestamp: BigInt,
   amount: BigInt,
-  isEip3009: bool
+  isEip3009: bool,
+  recipient: Bytes
 ): void {
   let epochDay = timestamp.div(SECONDS_PER_DAY)
   let dayId = makeDayId(epochDay)
@@ -96,6 +160,13 @@ export function updateDailyStats(
   if (stats == null) {
     stats = newDailyStats(dayId, epochDay)
   }
+  // Defensive init for grafted v0.1.x daily-stats rows.
+  if (stats.batchSettlements === null) stats.batchSettlements = ZERO_BI
+  if (stats.batchedPayments === null) stats.batchedPayments = ZERO_BI
+  if (stats.escrowDeposits === null) stats.escrowDeposits = ZERO_BI
+  if (stats.escrowVolume === null) stats.escrowVolume = ZERO_BI
+  if (stats.escrowVolumeDecimal === null) stats.escrowVolumeDecimal = ZERO_BD
+
   stats.totalPayments = stats.totalPayments.plus(ONE_BI)
   stats.totalVolume = stats.totalVolume.plus(amount)
   stats.totalVolumeDecimal = stats.totalVolumeDecimal.plus(toDecimal(amount))
@@ -104,14 +175,40 @@ export function updateDailyStats(
   } else {
     stats.permit2Payments = stats.permit2Payments.plus(ONE_BI)
   }
+  if (isKnownEscrow(recipient)) {
+    stats.escrowDeposits = (stats.escrowDeposits as BigInt).plus(ONE_BI)
+    stats.escrowVolume = (stats.escrowVolume as BigInt).plus(amount)
+    stats.escrowVolumeDecimal = (stats.escrowVolumeDecimal as BigDecimal).plus(toDecimal(amount))
+  }
   stats.save()
 }
 
-// ── Transfer-event daily stats (matches x402scan methodology) ────────────────
-// Called from handleAuthorizationUsed after scanning the receipt — we pass
-// the aggregated count + volume of ALL USDC Transfer logs in the same tx.
-// This avoids needing a separate Transfer event handler (which would require
-// indexing every USDC Transfer on Base — billions of events, days to sync).
+export function bumpBatchedPayments(timestamp: BigInt, count: BigInt): void {
+  let epochDay = timestamp.div(SECONDS_PER_DAY)
+  let dayId = makeDayId(epochDay)
+  let stats = X402DailyStats.load(dayId)
+  if (stats == null) {
+    stats = newDailyStats(dayId, epochDay)
+  }
+  if (stats.batchedPayments === null) stats.batchedPayments = ZERO_BI
+  stats.batchedPayments = (stats.batchedPayments as BigInt).plus(count)
+  stats.save()
+}
+
+function bumpBatchTxCounter(timestamp: BigInt): void {
+  let epochDay = timestamp.div(SECONDS_PER_DAY)
+  let dayId = makeDayId(epochDay)
+  let stats = X402DailyStats.load(dayId)
+  if (stats == null) {
+    stats = newDailyStats(dayId, epochDay)
+  }
+  if (stats.batchSettlements === null) stats.batchSettlements = ZERO_BI
+  if (stats.batchedPayments === null) stats.batchedPayments = ZERO_BI
+  stats.batchSettlements = (stats.batchSettlements as BigInt).plus(ONE_BI)
+  stats.batchedPayments = (stats.batchedPayments as BigInt).plus(BigInt.fromI32(2))
+  stats.save()
+}
+
 export function bumpTransferCounters(
   timestamp: BigInt,
   transferCount: BigInt,
@@ -129,7 +226,6 @@ export function bumpTransferCounters(
   stats.save()
 }
 
-// ── Construct a fresh X402DailyStats with all fields zeroed ──────────────────
 function newDailyStats(dayId: Bytes, epochDay: BigInt): X402DailyStats {
   let stats = new X402DailyStats(dayId)
   stats.date = epochDayToDateString(epochDay)
@@ -138,13 +234,17 @@ function newDailyStats(dayId: Bytes, epochDay: BigInt): X402DailyStats {
   stats.totalVolumeDecimal = ZERO_BD
   stats.eip3009Payments = ZERO_BI
   stats.permit2Payments = ZERO_BI
+  stats.batchSettlements = ZERO_BI
+  stats.batchedPayments = ZERO_BI
+  stats.escrowDeposits = ZERO_BI
+  stats.escrowVolume = ZERO_BI
+  stats.escrowVolumeDecimal = ZERO_BD
   stats.transferEvents = ZERO_BI
   stats.transferVolume = ZERO_BI
   stats.transferVolumeDecimal = ZERO_BD
   return stats
 }
 
-// ── Date string helper ───────────────────────────────────────────────────────
 function epochDayToDateString(epochDay: BigInt): string {
   let z = epochDay.toI32() + 719468
   let era = (z >= 0 ? z : z - 146096) / 146097
